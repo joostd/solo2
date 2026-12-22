@@ -113,10 +113,6 @@ mod app {
     struct Local {
         power: POWER,
         ctaphid_keepalive_receiver: Receiver<'static, Milliseconds, 1>,
-        // UP-indicator LEDs hoisted out of trussed's UserInterface: the idle
-        // loop drives them via `board::refresh_up_led` (ORing trussed status
-        // and a waiting wallet sign). Owned exclusively by idle, so plain Local.
-        leds: crate::board::Leds,
     }
 
     #[init]
@@ -128,6 +124,8 @@ mod app {
         let board = init_board(ctx.device);
         // Polled by both idle and trussed's UP wait (`check_user_presence`).
         crate::board::install_buttons(board.buttons);
+        // Driven by both idle and trussed's `set_status`.
+        crate::board::install_leds(board.leds);
 
         let (ctaphid_keepalive_sender, ctaphid_keepalive_receiver) = make_channel!(Milliseconds, 1);
         ctaphid_keepalive::spawn().unwrap();
@@ -150,7 +148,6 @@ mod app {
             Local {
                 power: board.power,
                 ctaphid_keepalive_receiver,
-                leds: board.leds,
             },
         )
     }
@@ -158,16 +155,20 @@ mod app {
     /// Idle: drain NFC + APDU + CTAPHID + USB. The contactless drain also
     /// runs in a separate `nfc_drain` task so reader reads don't have to
     /// wait for the idle loop to come around.
-    #[idle(shared = [apps, ctaphid_dispatch, apdu_dispatch, nfc_apdu_rq, usbd, ctaphid, #[cfg(feature = "ccid")] ccid, #[cfg(feature = "wallet")] wallet, #[cfg(feature = "wallet")] wallet_hid, ctaphid_keepalive_sender], local = [leds])]
+    #[idle(shared = [apps, ctaphid_dispatch, apdu_dispatch, nfc_apdu_rq, usbd, ctaphid, #[cfg(feature = "ccid")] ccid, #[cfg(feature = "wallet")] wallet, #[cfg(feature = "wallet")] wallet_hid, ctaphid_keepalive_sender])]
     fn idle(mut ctx: idle::Context) -> ! {
         loop {
             // Latch button gestures for the wallet consent path. FIDO's UP wait
             // blocks idle, so `check_user_presence` polls the buttons itself.
             crate::board::poll_buttons();
 
+            // Idle only runs outside trussed's UP wait; clear a waiting flag
+            // that a cancelled or timed-out wait left set.
+            crate::board::user_presence_wait_ended();
+
             // Drive the UP/"waiting" LED: on when trussed is waiting (FIDO) or
             // a wallet sign is waiting. Cheap (atomic loads + one GPIO write).
-            crate::board::refresh_up_led(ctx.local.leds);
+            crate::board::refresh_up_led();
 
             // Run the contactless drain inline once per loop too, in
             // case nfc_drain raced and an APDU is sitting in the

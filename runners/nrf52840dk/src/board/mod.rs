@@ -4,7 +4,8 @@
 //!
 //! Buttons and the user-presence LED live outside the `UserInterface`:
 //! `poll_buttons` (idle loop and `check_user_presence`) latches a gesture, and
-//! the idle loop's `refresh_up_led` lights LED4 while a sign or FIDO op waits.
+//! `refresh_up_led` (idle loop and `set_status`) lights LED4 while a sign or
+//! FIDO op waits.
 
 #[cfg(feature = "board-dk")]
 pub mod dk;
@@ -161,8 +162,8 @@ fn take_gesture() -> Gesture {
 // The single place that reads the idle-reachable presence inputs (the test
 // UP_CONTROL override, the NFC field, and the latched button gesture). Both the
 // blocking trussed `check_user_presence` and the non-blocking
-// `confirm_user_present_non_blocking` wrap this; neither touches the LED — the
-// idle loop owns that (`refresh_up_led`).
+// `confirm_user_present_non_blocking` wrap this; neither touches the LED
+// (`refresh_up_led` does).
 enum Presence {
     Grant(consent::Level),
     Deny,
@@ -331,11 +332,10 @@ static CONSENT_START: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 #[unsafe(no_mangle)]
 pub static mut UP_CONTROL: u8 = 0;
 
-// ── UP-indicator LED, in the idle loop ───────────────────────────────────────
+// ── UP-indicator LED ─────────────────────────────────────────────────────────
 //
-// The idle loop owns the `Leds` and drives the "waiting for user presence" LED
-// each pass, ORing two sources: trussed's status (`UI_WAITING`, set in
-// `set_status` for FIDO) and a wallet sign waiting
+// The "waiting for user presence" LED ORs two sources: trussed's status
+// (`UI_WAITING`, set in `set_status` for FIDO) and a wallet sign waiting
 // (`wallet_app::consent::is_up_requested()`). It lives here, not in
 // `UserInterface`, because a wallet sign waits via the runner-driven signal and
 // never reaches trussed's `set_status`.
@@ -348,9 +348,25 @@ pub fn waiting_for_user_presence() -> bool {
     UI_WAITING.load(Ordering::Relaxed)
 }
 
-/// Idle-loop UP-LED refresh: on when trussed is waiting (`UI_WAITING`) or a
-/// wallet sign is waiting (`is_up_requested`), else off. Cheap (atomic loads).
-pub fn refresh_up_led(leds: &mut Leds) {
+/// Clear `UI_WAITING`. trussed returns from a cancelled or timed-out UP wait
+/// without restoring its status; the wait busy-loops at a higher priority than
+/// idle, so whenever idle runs no wait is in progress.
+pub fn user_presence_wait_ended() {
+    UI_WAITING.store(false, Ordering::Relaxed);
+}
+
+static LEDS: Mutex<RefCell<Option<Leds>>> = Mutex::new(RefCell::new(None));
+
+pub fn install_leds(leds: Leds) {
+    cortex_m::interrupt::free(|cs| {
+        LEDS.borrow(cs).replace(Some(leds));
+    });
+}
+
+/// UP-LED refresh: on when trussed is waiting (`UI_WAITING`) or a wallet sign
+/// is waiting (`is_up_requested`), else off. Called from idle and from
+/// `set_status`, since trussed's UP wait blocks idle.
+pub fn refresh_up_led() {
     let waiting = UI_WAITING.load(Ordering::Relaxed) || {
         #[cfg(feature = "wallet")]
         {
@@ -361,7 +377,11 @@ pub fn refresh_up_led(leds: &mut Leds) {
             false
         }
     };
-    leds.set_brightness(if waiting { 255 } else { 0 });
+    cortex_m::interrupt::free(|cs| {
+        if let Some(leds) = LEDS.borrow(cs).borrow_mut().as_mut() {
+            leds.set_brightness(if waiting { 255 } else { 0 });
+        }
+    });
 }
 
 // ── Trussed UserInterface ────────────────────────────────────────────────────
@@ -402,17 +422,16 @@ impl trussed::platform::UserInterface for UserInterface {
     }
 
     fn set_status(&mut self, status: ui::Status) {
-        if status == ui::Status::WaitingForUserPresence && self.status != status {
+        if status == ui::Status::WaitingForUserPresence {
             // New presence window: drop a gesture latched before the request.
             take_gesture();
         }
         self.status = status;
-        // Record trussed's wish for the UP indicator; the idle loop
-        // (`refresh_up_led`) drives the LED, since the `Leds` live there.
         UI_WAITING.store(
             matches!(status, ui::Status::WaitingForUserPresence),
             Ordering::Relaxed,
         );
+        refresh_up_led();
     }
 
     fn status(&self) -> ui::Status {
