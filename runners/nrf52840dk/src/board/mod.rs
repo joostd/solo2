@@ -2,9 +2,9 @@
 //! defs + HAL handles live in [`dk`] / [`solo`] (compiled in via the
 //! `board-dk` / `board-solo` Cargo feature, mutually exclusive).
 //!
-//! Buttons and the user-presence LED live in the idle loop, not the
-//! `UserInterface`: `poll_buttons` latches a gesture and `refresh_up_led`
-//! lights LED4 while a sign or FIDO op waits for presence.
+//! Buttons and the user-presence LED live outside the `UserInterface`:
+//! `poll_buttons` (idle loop and `check_user_presence`) latches a gesture, and
+//! the idle loop's `refresh_up_led` lights LED4 while a sign or FIDO op waits.
 
 #[cfg(feature = "board-dk")]
 pub mod dk;
@@ -206,10 +206,45 @@ static CAP_CACHE: AtomicU8 = AtomicU8::new(0);
 
 use core::sync::atomic::AtomicU32;
 
-/// Idle-loop button poll: throttle the (~23 ms) cap-touch read to once per
-/// `CAP_THROTTLE_MS`, run the gesture detector, and latch any committed
-/// Approve/Deny. Cheap on the throttled passes (just an atomic compare).
-pub fn poll_buttons(buttons: &Buttons, gesture: &mut GestureDetector, now_ms: u32) {
+/// Buttons + gesture state, shared by idle and trussed's UP wait. A poller
+/// takes them out of the slot so the slow cap-touch read runs with interrupts
+/// enabled; a poller that finds the slot empty skips that pass.
+static BUTTONS: Mutex<RefCell<Option<(Buttons, GestureDetector)>>> = Mutex::new(RefCell::new(None));
+
+use core::cell::RefCell;
+use cortex_m::interrupt::Mutex;
+
+pub fn install_buttons(buttons: Buttons) {
+    cortex_m::interrupt::free(|cs| {
+        BUTTONS
+            .borrow(cs)
+            .replace(Some((buttons, GestureDetector::new())));
+    });
+}
+
+/// Poll the buttons and latch any committed Approve/Deny. Called from idle and
+/// from `check_user_presence`: during FIDO's UP wait trussed busy-waits at a
+/// higher priority than idle, which is itself blocked in ctaphid dispatch.
+pub fn poll_buttons() {
+    let Some((buttons, mut gesture)) =
+        cortex_m::interrupt::free(|cs| BUTTONS.borrow(cs).borrow_mut().take())
+    else {
+        return;
+    };
+    let now_ms = {
+        use rtic_monotonics::Monotonic;
+        crate::app::Mono::now().duration_since_epoch().to_millis()
+    };
+    poll_buttons_inner(&buttons, &mut gesture, now_ms);
+    cortex_m::interrupt::free(|cs| {
+        BUTTONS.borrow(cs).replace(Some((buttons, gesture)));
+    });
+}
+
+/// Throttle the (~23 ms) cap-touch read to once per `CAP_THROTTLE_MS`, run the
+/// gesture detector, and latch any committed Approve/Deny. Cheap on the
+/// throttled passes (just an atomic compare).
+fn poll_buttons_inner(buttons: &Buttons, gesture: &mut GestureDetector, now_ms: u32) {
     let last = CAP_LAST_MS.load(Ordering::Relaxed);
     let (left, right, deny) = if now_ms.wrapping_sub(last) >= CAP_THROTTLE_MS {
         let l = buttons.left();
@@ -308,6 +343,11 @@ pub static mut UP_CONTROL: u8 = 0;
 /// True when trussed wants the UP indicator on (set in `set_status`).
 static UI_WAITING: AtomicBool = AtomicBool::new(false);
 
+/// Whether trussed is waiting for user presence (CTAPHID keepalive status).
+pub fn waiting_for_user_presence() -> bool {
+    UI_WAITING.load(Ordering::Relaxed)
+}
+
 /// Idle-loop UP-LED refresh: on when trussed is waiting (`UI_WAITING`) or a
 /// wallet sign is waiting (`is_up_requested`), else off. Cheap (atomic loads).
 pub fn refresh_up_led(leds: &mut Leds) {
@@ -346,6 +386,8 @@ impl UserInterface {
 
 impl trussed::platform::UserInterface for UserInterface {
     fn check_user_presence(&mut self) -> consent::Level {
+        // Idle can't run during this wait, so poll the buttons here.
+        poll_buttons();
         match read_presence() {
             Presence::Grant(level) => level,
             Presence::Deny => {
@@ -360,6 +402,10 @@ impl trussed::platform::UserInterface for UserInterface {
     }
 
     fn set_status(&mut self, status: ui::Status) {
+        if status == ui::Status::WaitingForUserPresence && self.status != status {
+            // New presence window: drop a gesture latched before the request.
+            take_gesture();
+        }
         self.status = status;
         // Record trussed's wish for the UP indicator; the idle loop
         // (`refresh_up_led`) drives the LED, since the `Leds` live there.

@@ -3633,6 +3633,7 @@ dependencies = [
  "opcard",
  "panic-halt",
  "piv-authenticator",
+ "ref-swap",
  "rtic",
  "rtic-monotonics",
  "rtic-sync",

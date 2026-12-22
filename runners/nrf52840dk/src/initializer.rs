@@ -19,6 +19,7 @@ use nrf52840_hal::{
     usbd::{UsbPeripheral, Usbd},
 };
 use nrf52840_pac::POWER;
+use ref_swap::OptionRefSwap;
 use static_cell::StaticCell;
 use usb_device::{
     bus::UsbBusAllocator,
@@ -33,6 +34,11 @@ use crate::flash::InternalFlashStorage;
 use crate::nfct::NfctDevice;
 use crate::types::{Apps, Board, RunnerStore, Trussed, VolatileStorage};
 use crate::CTAPHID_MESSAGE_SIZE;
+use trussed_core::InterruptFlag;
+
+/// Interrupt flag of the app serving the current CTAPHID request. Shared by the
+/// USB class (sets it on CANCEL) and the dispatcher (swaps in the app's flag).
+static CTAPHID_INTERRUPT: OptionRefSwap<'static, InterruptFlag> = OptionRefSwap::new(None);
 
 pub type UsbClock = Clocks<ExternalOscillator, Internal, LfOscStarted>;
 pub type UsbBus = Usbd<UsbPeripheral<'static>>;
@@ -153,10 +159,11 @@ pub fn init_board(dp: nrf52840_pac::Peripherals) -> BoardComponents {
         [uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5]],
     );
 
-    let mut ctaphid: CtapHidClass = CtapHid::new(usb_bus, ctaphid_rq, 0)
-        .implements_ctap1()
-        .implements_ctap2()
-        .implements_wink();
+    let mut ctaphid: CtapHidClass =
+        CtapHid::with_interrupt(usb_bus, ctaphid_rq, Some(&CTAPHID_INTERRUPT), 0)
+            .implements_ctap1()
+            .implements_ctap2()
+            .implements_wink();
     ctaphid.set_version(usbd_ctaphid::Version {
         major: 0,
         minor: 1,
@@ -189,7 +196,8 @@ pub fn init_board(dp: nrf52840_pac::Peripherals) -> BoardComponents {
     #[cfg(not(feature = "wallet"))]
     let wallet_hid: WalletHidClass = ();
 
-    let ctaphid_dispatch = CtaphidDispatchDefault::new(ctaphid_rp);
+    let ctaphid_dispatch =
+        CtaphidDispatchDefault::with_interrupt(ctaphid_rp, Some(&CTAPHID_INTERRUPT));
 
     // NOTE: the UsbDevice is built later (after the FS mount + DeviceConfig
     // load) so the persisted USB vid/pid/strings can drive enumeration — the USB
@@ -261,10 +269,7 @@ pub fn init_board(dp: nrf52840_pac::Peripherals) -> BoardComponents {
     // that the FS is mounted. Defaults to SoloKeys 0x1209:0xbeee; a `wallet`
     // build can be set to emulate Ledger (0x2c97:0x7000) for host tools.
     let usbd = {
-        let mut fs = trussed::store::ClientFilestore::new(
-            littlefs2::path!("admin").into(),
-            store,
-        );
+        let mut fs = trussed::store::ClientFilestore::new(littlefs2::path!("admin").into(), store);
         let dc = admin_app::load_config::<_, crate::device_config::DeviceConfig>(&mut fs)
             .unwrap_or_default();
         let manufacturer: &'static str = if dc.usb.manufacturer.is_empty() {

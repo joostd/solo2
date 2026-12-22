@@ -8,9 +8,9 @@
 //! `device_config`, with the usb.* overrides gated on `wallet` (lpc55 gates on
 //! `hacker`); the nRF DK has no configurable status LED, so no led fields.
 
-use admin_app::{Config, ConfigField, ConfigValueMut};
 #[cfg(feature = "wallet")]
 use admin_app::FieldType;
+use admin_app::{Config, ConfigField, ConfigValueMut};
 
 /// USB descriptor strings. Capacity is ours: admin-app's `String` field takes a
 /// `StringView`, so any `heapless::String<N>` works.

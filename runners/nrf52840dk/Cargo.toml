@@ -57,6 +57,7 @@ usb-device       .workspace = true
 usbd-ctaphid     .workspace = true
 usbd-ccid        = { workspace = true, optional = true }
 ctaphid-dispatch .workspace = true
+ref-swap         .workspace = true
 apdu-dispatch    .workspace = true
 interchange      .workspace = true
 

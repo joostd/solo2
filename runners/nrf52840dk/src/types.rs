@@ -28,9 +28,9 @@ use generic_array::typenum::{U128, U8};
 use littlefs2::const_ram_storage;
 use nrf52840_hal::rng::Rng;
 use trussed::client::MultiplexedClient;
-use trussed_core::InterruptFlag;
 use trussed::platform;
 use trussed::store::DynFilesystem;
+use trussed_core::InterruptFlag;
 
 use crate::board::{Syscall, UserInterface};
 use crate::dispatch::Dispatch;
@@ -293,10 +293,8 @@ impl Apps {
         );
         // Load the persisted DeviceConfig (usb vid/pid/strings) so a SET_CONFIG
         // survives reboot; fall back to defaults on any error.
-        let mut admin_fs = trussed::store::ClientFilestore::new(
-            littlefs2::path!("admin").into(),
-            store,
-        );
+        let mut admin_fs =
+            trussed::store::ClientFilestore::new(littlefs2::path!("admin").into(), store);
         let admin = AdminApp::load_config(
             admin_client,
             &mut admin_fs,

@@ -113,12 +113,6 @@ mod app {
     struct Local {
         power: POWER,
         ctaphid_keepalive_receiver: Receiver<'static, Milliseconds, 1>,
-        // Buttons hoisted out of trussed's UserInterface: the idle loop polls
-        // them via `board::poll_buttons` and latches gestures into a global
-        // that both `check_user_presence` (FIDO) and `confirm_user_present_non_blocking` (wallet)
-        // consume. Owned exclusively by idle, so plain Local (no lock).
-        buttons: crate::board::Buttons,
-        gesture: crate::board::GestureDetector,
         // UP-indicator LEDs hoisted out of trussed's UserInterface: the idle
         // loop drives them via `board::refresh_up_led` (ORing trussed status
         // and a waiting wallet sign). Owned exclusively by idle, so plain Local.
@@ -132,6 +126,8 @@ mod app {
         Mono::start(ctx.core.SYST, SYSTICK_FREQ_HZ);
 
         let board = init_board(ctx.device);
+        // Polled by both idle and trussed's UP wait (`check_user_presence`).
+        crate::board::install_buttons(board.buttons);
 
         let (ctaphid_keepalive_sender, ctaphid_keepalive_receiver) = make_channel!(Milliseconds, 1);
         ctaphid_keepalive::spawn().unwrap();
@@ -154,8 +150,6 @@ mod app {
             Local {
                 power: board.power,
                 ctaphid_keepalive_receiver,
-                buttons: board.buttons,
-                gesture: crate::board::GestureDetector::new(),
                 leds: board.leds,
             },
         )
@@ -164,18 +158,12 @@ mod app {
     /// Idle: drain NFC + APDU + CTAPHID + USB. The contactless drain also
     /// runs in a separate `nfc_drain` task so reader reads don't have to
     /// wait for the idle loop to come around.
-    #[idle(shared = [apps, ctaphid_dispatch, apdu_dispatch, nfc_apdu_rq, usbd, ctaphid, #[cfg(feature = "ccid")] ccid, #[cfg(feature = "wallet")] wallet, #[cfg(feature = "wallet")] wallet_hid, ctaphid_keepalive_sender], local = [buttons, gesture, leds])]
+    #[idle(shared = [apps, ctaphid_dispatch, apdu_dispatch, nfc_apdu_rq, usbd, ctaphid, #[cfg(feature = "ccid")] ccid, #[cfg(feature = "wallet")] wallet, #[cfg(feature = "wallet")] wallet_hid, ctaphid_keepalive_sender], local = [leds])]
     fn idle(mut ctx: idle::Context) -> ! {
         loop {
-            // Poll the hoisted buttons every pass and latch any committed
-            // gesture into the global consumed by `check_user_presence` (FIDO)
-            // and `confirm_user_present_non_blocking` (wallet). Cheap except the throttled cap-touch
-            // read. Runs regardless of `wallet` — FIDO needs fresh gestures too.
-            {
-                use rtic_monotonics::Monotonic;
-                let now_ms = crate::app::Mono::now().duration_since_epoch().to_millis();
-                crate::board::poll_buttons(ctx.local.buttons, ctx.local.gesture, now_ms);
-            }
+            // Latch button gestures for the wallet consent path. FIDO's UP wait
+            // blocks idle, so `check_user_presence` polls the buttons itself.
+            crate::board::poll_buttons();
 
             // Drive the UP/"waiting" LED: on when trussed is waiting (FIDO) or
             // a wallet sign is waiting. Cheap (atomic loads + one GPIO write).
@@ -303,7 +291,7 @@ mod app {
             let next = ctx
                 .shared
                 .ctaphid
-                .lock(|ctaphid| ctaphid.send_keepalive(false));
+                .lock(|ctaphid| ctaphid.send_keepalive(crate::board::waiting_for_user_presence()));
             if let usbd_ctaphid::types::Status::ReceivedData(ms) = next {
                 let _ = ctx.local.ctaphid_keepalive_receiver.try_recv();
                 ctx.shared
