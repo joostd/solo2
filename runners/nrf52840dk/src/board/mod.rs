@@ -137,6 +137,15 @@ const GESTURE_DENY: u8 = 2;
 
 static BUTTON_GESTURE: AtomicU8 = AtomicU8::new(GESTURE_NONE);
 
+/// Set when a Deny gesture ends trussed's UP wait. The wait reports it as
+/// `Interrupted`, like a host CANCEL; this tells the two apart.
+static USER_DENIED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the last UP wait ended by a Deny gesture (one-shot).
+pub fn take_user_denied() -> bool {
+    USER_DENIED.swap(false, Ordering::AcqRel)
+}
+
 /// Latch a committed gesture. A fresh Approve/Deny replaces whatever is there;
 /// a `None` never overwrites an un-consumed Approve/Deny (so a gesture survives
 /// until a consumer drains it).
@@ -411,6 +420,7 @@ impl trussed::platform::UserInterface for UserInterface {
         match read_presence() {
             Presence::Grant(level) => level,
             Presence::Deny => {
+                USER_DENIED.store(true, Ordering::Release);
                 // ctaphid-dispatch sets the active app's InterruptFlag
                 // to Working before calling us, so the CAS in interrupt()
                 // succeeds and trussed's UP loop bails on the next iter.
@@ -425,6 +435,7 @@ impl trussed::platform::UserInterface for UserInterface {
         if status == ui::Status::WaitingForUserPresence {
             // New presence window: drop a gesture latched before the request.
             take_gesture();
+            USER_DENIED.store(false, Ordering::Release);
         }
         self.status = status;
         UI_WAITING.store(

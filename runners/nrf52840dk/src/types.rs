@@ -160,7 +160,44 @@ impl admin_app::StatusBytes for AdminStatus {
 
 pub type AdminApp =
     admin_app::App<TrussedClient, Reboot, AdminStatus, crate::device_config::DeviceConfig>;
-pub type FidoApp = fido_authenticator::Authenticator<fido_authenticator::Conforming, TrussedClient>;
+pub type FidoApp = fido_authenticator::Authenticator<ButtonPresence, TrussedClient>;
+
+/// `Conforming` user presence that reports a Deny gesture (SW3, or both
+/// buttons) as `OperationDenied`. trussed ends the wait with `Interrupted` either
+/// way, which `Conforming` maps to `KeepaliveCancel`, the reply to a host CANCEL.
+#[derive(Copy, Clone)]
+pub struct ButtonPresence;
+
+impl ButtonPresence {
+    fn map(result: fido_authenticator::Result<()>) -> fido_authenticator::Result<()> {
+        match result {
+            Err(fido_authenticator::Error::KeepaliveCancel) if crate::board::take_user_denied() => {
+                Err(fido_authenticator::Error::OperationDenied)
+            }
+            other => other,
+        }
+    }
+}
+
+impl fido_authenticator::UserPresence for ButtonPresence {
+    fn user_present<T: fido_authenticator::TrussedRequirements>(
+        self,
+        trussed: &mut T,
+        timeout_milliseconds: u32,
+    ) -> fido_authenticator::Result<()> {
+        Self::map(fido_authenticator::Conforming {}.user_present(trussed, timeout_milliseconds))
+    }
+
+    fn user_present_strong<T: fido_authenticator::TrussedRequirements>(
+        self,
+        trussed: &mut T,
+        timeout_milliseconds: u32,
+    ) -> fido_authenticator::Result<()> {
+        Self::map(
+            fido_authenticator::Conforming {}.user_present_strong(trussed, timeout_milliseconds),
+        )
+    }
+}
 pub type NdefApp = ndef_app::App<TrussedClient>;
 pub type SecretsApp = secrets_app::Authenticator<TrussedClient>;
 pub type PivApp = piv_authenticator::Authenticator<TrussedClient>;
@@ -324,7 +361,7 @@ impl Apps {
         );
         let fido = fido_authenticator::Authenticator::new(
             fido_client,
-            fido_authenticator::Conforming {},
+            ButtonPresence,
             // Shared with the lpc55 runner; `max_resident` is 50 on the DK.
             solo_apps::config::fido_config(pkg_version_u32(), 50),
         );
